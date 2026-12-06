@@ -41,9 +41,6 @@ pub fn trim(lines: &[String], last_message: &str) -> Option<Vec<String>> {
             && row["isSidechain"] != true
             && !has_tool_result(row)
     })?;
-    rows[brief]["uuid"].as_str()?;
-    rows[summary_row]["uuid"].as_str()?;
-
     let mut keep = HashSet::new();
     let mut current = leaf?;
     while current != summary_row {
@@ -83,12 +80,7 @@ pub fn trim(lines: &[String], last_message: &str) -> Option<Vec<String>> {
     replacement["parentUuid"] = rows[opening_end]["uuid"].clone();
     replacement["message"]["content"] = json!([{ "type": "text", "text": summary }]);
     let mut replacement = replacement.to_string();
-    let original = &lines[summary_row];
-    if original.ends_with("\r\n") {
-        replacement.push_str("\r\n");
-    } else if original.ends_with('\n') {
-        replacement.push('\n');
-    }
+    replacement.push('\n');
 
     Some(
         lines
@@ -118,7 +110,7 @@ fn summary_block(message: &str) -> Option<&str> {
     for line in through_closing_marker.split_inclusive('\n').rev() {
         start -= line.len();
         if line.lines().next() == Some("<shed-summary>") {
-            return Some(&message[start..]);
+            return Some(&through_closing_marker[start..]);
         }
     }
     None
