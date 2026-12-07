@@ -1,21 +1,34 @@
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
-pub fn trim(lines: &[String], last_message: &str) -> Option<Vec<String>> {
-    let summary = summary_block(last_message)?;
-    let rows: Vec<Value> = lines
+#[derive(Debug, PartialEq)]
+pub enum Trim {
+    Rewrite(Vec<String>),
+    Pending,
+    Skip,
+}
+
+pub fn trim(lines: &[String], last_message: &str) -> Trim {
+    if lines.last().is_some_and(|line| !line.ends_with('\n')) {
+        return Trim::Pending;
+    }
+    let Some(summary) = summary_block(last_message) else {
+        return Trim::Skip;
+    };
+    let Some(rows) = lines
         .iter()
         .map(|line| serde_json::from_str(line).ok())
-        .collect::<Option<_>>()?;
-    let summary_row = rows.iter().rposition(|row| row["type"] == "assistant")?;
-    let last_text = rows[summary_row]["message"]["content"]
-        .as_array()?
+        .collect::<Option<Vec<Value>>>()
+    else {
+        return Trim::Skip;
+    };
+    let Some(summary_row) = rows
         .iter()
-        .rfind(|block| block["type"] == "text")?["text"]
-        .as_str()?;
-    if summary_block(last_text)? != summary {
-        return None;
-    }
+        .rposition(|row| row["type"] == "assistant")
+        .filter(|&index| last_summary(&rows[index]) == Some(summary))
+    else {
+        return Trim::Pending;
+    };
 
     let mut by_uuid = HashMap::new();
     let mut only_child = HashMap::new();
@@ -23,7 +36,7 @@ pub fn trim(lines: &[String], last_message: &str) -> Option<Vec<String>> {
     for (index, row) in rows.iter().enumerate() {
         if let Some(uuid) = row["uuid"].as_str() {
             if by_uuid.insert(uuid, index).is_some() {
-                return None;
+                return Trim::Skip;
             }
             if let Some(parent) = row["parentUuid"].as_str() {
                 only_child
@@ -34,13 +47,38 @@ pub fn trim(lines: &[String], last_message: &str) -> Option<Vec<String>> {
             leaf = Some(index);
         }
     }
-    let brief = rows.iter().position(|row| {
-        row["type"] == "user"
-            && row["isMeta"] != true
-            && row["isCompactSummary"] != true
-            && row["isSidechain"] != true
-            && !has_tool_result(row)
-    })?;
+    let Some(closing) = closing_rows(&rows, &by_uuid, leaf, summary_row) else {
+        return Trim::Pending;
+    };
+    match rewrite(
+        lines,
+        &rows,
+        &by_uuid,
+        &only_child,
+        closing,
+        summary_row,
+        summary,
+    ) {
+        Some(output) => Trim::Rewrite(output),
+        None => Trim::Skip,
+    }
+}
+
+fn last_summary(row: &Value) -> Option<&str> {
+    let text = row["message"]["content"]
+        .as_array()?
+        .iter()
+        .rfind(|block| block["type"] == "text")?["text"]
+        .as_str()?;
+    summary_block(text)
+}
+
+fn closing_rows(
+    rows: &[Value],
+    by_uuid: &HashMap<&str, usize>,
+    leaf: Option<usize>,
+    summary_row: usize,
+) -> Option<HashSet<usize>> {
     let mut keep = HashSet::new();
     let mut current = leaf?;
     while current != summary_row {
@@ -51,8 +89,26 @@ pub fn trim(lines: &[String], last_message: &str) -> Option<Vec<String>> {
         current = *by_uuid.get(row["parentUuid"].as_str()?)?;
     }
     keep.insert(summary_row);
+    Some(keep)
+}
 
-    current = brief;
+fn rewrite(
+    lines: &[String],
+    rows: &[Value],
+    by_uuid: &HashMap<&str, usize>,
+    only_child: &HashMap<&str, Option<usize>>,
+    mut keep: HashSet<usize>,
+    summary_row: usize,
+    summary: &str,
+) -> Option<Vec<String>> {
+    let brief = rows.iter().position(|row| {
+        row["type"] == "user"
+            && row["isMeta"] != true
+            && row["isCompactSummary"] != true
+            && row["isSidechain"] != true
+            && !has_tool_result(row)
+    })?;
+    let mut current = brief;
     loop {
         let row = &rows[current];
         if row["type"] == "assistant" || has_tool_result(row) || !keep.insert(current) {
@@ -157,7 +213,9 @@ mod tests {
     #[test]
     fn keeps_opening_latest_summary_and_closing_rows() {
         let lines = transcript();
-        let output = trim(&lines, LAST_MESSAGE).unwrap();
+        let Trim::Rewrite(output) = trim(&lines, LAST_MESSAGE) else {
+            panic!("expected a rewrite");
+        };
         assert_eq!(&output[..4], &lines[..4]);
         assert_eq!(
             serde_json::from_str::<Value>(&output[4]).unwrap(),
@@ -170,12 +228,39 @@ mod tests {
     }
 
     #[test]
-    fn skips_when_the_next_prompt_precedes_its_assistant_row() {
+    fn waits_when_the_next_prompt_follows_the_closing_rows() {
         let mut lines = transcript();
         lines.push(
             r#"{"type":"user","uuid":"prompt-3","parentUuid":"leaf","message":{"content":"Continue again"}}"#
-                .to_owned(),
+                .to_owned()
+                + "\n",
         );
-        assert_eq!(trim(&lines, LAST_MESSAGE), None);
+        assert_eq!(trim(&lines, LAST_MESSAGE), Trim::Pending);
+    }
+
+    #[test]
+    fn waits_when_the_last_assistant_row_holds_only_thinking() {
+        let mut lines = transcript();
+        lines.truncate(10);
+        lines.push(
+            r#"{"type":"assistant","uuid":"thinking-2","parentUuid":"result-2","message":{"content":[{"type":"thinking","thinking":"Notes"}]}}"#
+                .to_owned()
+                + "\n",
+        );
+        assert_eq!(trim(&lines, LAST_MESSAGE), Trim::Pending);
+    }
+
+    #[test]
+    fn waits_when_the_last_line_has_no_trailing_newline() {
+        let mut lines = transcript();
+        lines.push(r#"{"type":"assistant","uuid":"summary-3""#.to_owned());
+        assert_eq!(trim(&lines, LAST_MESSAGE), Trim::Pending);
+    }
+
+    #[test]
+    fn skips_when_two_rows_share_a_uuid() {
+        let mut lines = transcript();
+        lines[5] = lines[5].replace(r#""uuid":"result-1""#, r#""uuid":"call-1""#);
+        assert_eq!(trim(&lines, LAST_MESSAGE), Trim::Skip);
     }
 }

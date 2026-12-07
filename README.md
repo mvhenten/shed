@@ -2,15 +2,15 @@ Shed. Shedding dead weight from your context.
 
 Shed is a Claude Code Stop hook for long-lived sessions. At the end of a turn, it checks that the rolling summary in the Stop event matches the final assistant message saved in the transcript. It keeps the opening brief and its startup context, the marked summary, and any closing hook records on the active conversation chain. It drops the intervening turns, including earlier summaries, tool calls, and tool results.
 
-Shed leaves the transcript untouched if the current summary cannot be verified or the retained conversation chain cannot be reconstructed. A transcript append that overlaps the final file replacement can still be lost.
+Shed waits up to 1 second for Claude Code to write the final assistant row. Shed leaves the transcript untouched if the current summary cannot be verified or the retained conversation chain cannot be reconstructed. A transcript append that overlaps the final file replacement can still be lost.
 
 ## Install
 
-On x86-64 Linux, download the latest release to a directory on your `PATH`:
+On x86-64 or aarch64 Linux, download the latest release for your architecture to a directory on your `PATH`:
 
 ```sh
 mkdir -p "$HOME/.local/bin"
-curl -fL https://github.com/mvhenten/shed/releases/latest/download/shed-x86_64-unknown-linux-musl -o "$HOME/.local/bin/shed"
+curl -fL https://github.com/mvhenten/shed/releases/latest/download/shed-$(uname -m)-unknown-linux-musl -o "$HOME/.local/bin/shed"
 chmod +x "$HOME/.local/bin/shed"
 ```
 
