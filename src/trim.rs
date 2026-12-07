@@ -275,4 +275,164 @@ mod tests {
         lines[5] = lines[5].replace(r#""uuid":"result-1""#, r#""uuid":"call-1""#);
         assert_eq!(trim(&lines, LAST_MESSAGE), Trim::Skip);
     }
+
+    fn first_trim(lines: &[String]) -> Vec<String> {
+        match trim(lines, LAST_MESSAGE) {
+            Trim::Rewrite(output) => output,
+            other => panic!("expected a rewrite, got {other:?}"),
+        }
+    }
+
+    fn ids(lines: &[String]) -> Vec<String> {
+        lines
+            .iter()
+            .map(|line| {
+                let row: Value = serde_json::from_str(line).unwrap();
+                row["uuid"]
+                    .as_str()
+                    .unwrap_or(row["type"].as_str().unwrap())
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    fn row(value: Value) -> String {
+        format!("{value}\n")
+    }
+
+    const THIRD_MESSAGE: &str = "Turn three.\n\n<shed-summary>\nThird state\n</shed-summary>";
+
+    #[test]
+    fn trims_the_turn_that_follows_a_restart() {
+        let mut lines = first_trim(&transcript());
+        lines.push(row(json!({"type":"queue-operation"})));
+        lines.push(row(
+            json!({"type":"attachment","uuid":"boot-1","parentUuid":"leaf"}),
+        ));
+        lines.push(row(
+            json!({"type":"attachment","uuid":"boot-2","parentUuid":"boot-1"}),
+        ));
+        lines.push(row(
+            json!({"type":"user","uuid":"prompt-3","parentUuid":"boot-2","message":{"content":"Again"}}),
+        ));
+        lines.push(row(
+            json!({"type":"assistant","uuid":"call-3","parentUuid":"prompt-3","message":{"content":[{"type":"tool_use","id":"tool-3"}]}}),
+        ));
+        lines.push(row(
+            json!({"type":"user","uuid":"result-3","parentUuid":"call-3","message":{"content":[{"type":"tool_result","tool_use_id":"tool-3"}]}}),
+        ));
+        lines.push(row(
+            json!({"type":"assistant","uuid":"summary-3","parentUuid":"result-3","message":{"content":[{"type":"text","text":THIRD_MESSAGE}]}}),
+        ));
+        lines.push(row(
+            json!({"type":"attachment","uuid":"hook-3","parentUuid":"summary-3"}),
+        ));
+        lines.push(row(
+            json!({"type":"system","uuid":"leaf-3","parentUuid":"hook-3"}),
+        ));
+
+        let Trim::Rewrite(output) = trim(&lines, THIRD_MESSAGE) else {
+            panic!("expected a rewrite");
+        };
+        assert_eq!(
+            ids(&output),
+            [
+                "queue-operation",
+                "root",
+                "brief",
+                "opening",
+                "summary-3",
+                "hook-3",
+                "leaf-3"
+            ]
+        );
+    }
+
+    #[test]
+    fn trims_a_turn_that_straddles_a_restart() {
+        let mut lines = first_trim(&transcript());
+        lines.push(row(
+            json!({"type":"user","uuid":"prompt-3","parentUuid":"leaf","message":{"content":"Again"}}),
+        ));
+        lines.push(row(
+            json!({"type":"assistant","uuid":"call-3","parentUuid":"prompt-3","message":{"content":[{"type":"tool_use","id":"tool-3"}]}}),
+        ));
+        lines.push(row(
+            json!({"type":"user","uuid":"result-3","parentUuid":"call-3","message":{"content":[{"type":"tool_result","tool_use_id":"tool-3"}]}}),
+        ));
+        lines.push(row(
+            json!({"type":"attachment","uuid":"boot-1","parentUuid":"result-3"}),
+        ));
+        lines.push(row(
+            json!({"type":"attachment","uuid":"boot-2","parentUuid":"boot-1"}),
+        ));
+        lines.push(row(
+            json!({"type":"user","uuid":"prompt-4","parentUuid":"boot-2","message":{"content":"Carry on"}}),
+        ));
+        lines.push(row(
+            json!({"type":"assistant","uuid":"summary-3","parentUuid":"prompt-4","message":{"content":[{"type":"text","text":THIRD_MESSAGE}]}}),
+        ));
+        lines.push(row(
+            json!({"type":"attachment","uuid":"hook-3","parentUuid":"summary-3"}),
+        ));
+        lines.push(row(
+            json!({"type":"system","uuid":"leaf-3","parentUuid":"hook-3"}),
+        ));
+
+        let Trim::Rewrite(output) = trim(&lines, THIRD_MESSAGE) else {
+            panic!("expected a rewrite");
+        };
+        assert_eq!(
+            ids(&output),
+            [
+                "queue-operation",
+                "root",
+                "brief",
+                "opening",
+                "summary-3",
+                "hook-3",
+                "leaf-3"
+            ]
+        );
+    }
+
+    #[test]
+    fn keeps_only_the_summary_row_of_a_response_split_into_rows() {
+        let mut lines = transcript();
+        lines.splice(
+            10..11,
+            [
+                row(
+                    json!({"type":"assistant","uuid":"thinking-2","parentUuid":"result-2","message":{"content":[{"type":"thinking","thinking":"Notes"}]}}),
+                ),
+                row(
+                    json!({"type":"assistant","uuid":"text-2","parentUuid":"thinking-2","message":{"content":[{"type":"text","text":"Turn two."}]}}),
+                ),
+                row(
+                    json!({"type":"assistant","uuid":"summary-2","parentUuid":"text-2","message":{"content":[{"type":"text","text":SUMMARY}]}}),
+                ),
+            ],
+        );
+
+        let Trim::Rewrite(output) = trim(&lines, SUMMARY) else {
+            panic!("expected a rewrite");
+        };
+        assert_eq!(
+            ids(&output),
+            [
+                "queue-operation",
+                "root",
+                "brief",
+                "opening",
+                "summary-2",
+                "hook",
+                "leaf"
+            ]
+        );
+        let summary: Value = serde_json::from_str(&output[4]).unwrap();
+        assert_eq!(
+            summary["message"]["content"],
+            json!([{ "type": "text", "text": SUMMARY }])
+        );
+    }
 }
