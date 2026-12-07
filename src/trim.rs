@@ -22,14 +22,6 @@ pub fn trim(lines: &[String], last_message: &str) -> Trim {
     else {
         return Trim::Skip;
     };
-    let Some(summary_row) = rows
-        .iter()
-        .rposition(|row| row["type"] == "assistant")
-        .filter(|&index| last_summary(&rows[index]) == Some(summary))
-    else {
-        return Trim::Pending;
-    };
-
     let mut by_uuid = HashMap::new();
     let mut only_child = HashMap::new();
     let mut leaf = None;
@@ -47,6 +39,13 @@ pub fn trim(lines: &[String], last_message: &str) -> Trim {
             leaf = Some(index);
         }
     }
+    let Some(summary_row) = rows
+        .iter()
+        .rposition(|row| row["type"] == "assistant")
+        .filter(|&index| last_summary(&rows[index]) == Some(summary))
+    else {
+        return Trim::Pending;
+    };
     let Some(closing) = closing_rows(&rows, &by_uuid, leaf, summary_row) else {
         return Trim::Pending;
     };
@@ -255,6 +254,19 @@ mod tests {
         let mut lines = transcript();
         lines.push(r#"{"type":"assistant","uuid":"summary-3""#.to_owned());
         assert_eq!(trim(&lines, LAST_MESSAGE), Trim::Pending);
+    }
+
+    #[test]
+    fn skips_duplicate_uuids_before_waiting_for_the_summary() {
+        let mut lines = transcript();
+        lines.truncate(10);
+        lines[5] = lines[5].replace(r#""uuid":"result-1""#, r#""uuid":"call-1""#);
+        lines.push(
+            r#"{"type":"assistant","uuid":"thinking-2","parentUuid":"result-2","message":{"content":[{"type":"thinking","thinking":"Notes"}]}}"#
+                .to_owned()
+                + "\n",
+        );
+        assert_eq!(trim(&lines, LAST_MESSAGE), Trim::Skip);
     }
 
     #[test]
