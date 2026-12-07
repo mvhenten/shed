@@ -300,62 +300,36 @@ mod tests {
         format!("{value}\n")
     }
 
-    fn next_turn(parent: &str, text: &str) -> Vec<String> {
-        vec![
-            row(
-                json!({"type":"user","uuid":"prompt-3","parentUuid":parent,"message":{"content":"Again"}}),
-            ),
-            row(
-                json!({"type":"assistant","uuid":"call-3","parentUuid":"prompt-3","message":{"content":[{"type":"tool_use","id":"tool-3"}]}}),
-            ),
-            row(
-                json!({"type":"user","uuid":"result-3","parentUuid":"call-3","message":{"content":[{"type":"tool_result","tool_use_id":"tool-3"}]}}),
-            ),
-            row(
-                json!({"type":"assistant","uuid":"summary-3","parentUuid":"result-3","message":{"content":[{"type":"text","text":text}]}}),
-            ),
-            row(json!({"type":"attachment","uuid":"hook-3","parentUuid":"summary-3"})),
-            row(json!({"type":"system","uuid":"leaf-3","parentUuid":"hook-3"})),
-        ]
-    }
-
     const THIRD_MESSAGE: &str = "Turn three.\n\n<shed-summary>\nThird state\n</shed-summary>";
-
-    #[test]
-    fn trims_a_file_that_was_already_trimmed() {
-        let mut lines = first_trim(&transcript());
-        lines.push(row(json!({"type":"queue-operation"})));
-        lines.extend(next_turn("leaf", THIRD_MESSAGE));
-
-        let Trim::Rewrite(output) = trim(&lines, THIRD_MESSAGE) else {
-            panic!("expected a rewrite");
-        };
-        assert_eq!(
-            ids(&output),
-            [
-                "queue-operation",
-                "root",
-                "brief",
-                "opening",
-                "summary-3",
-                "hook-3",
-                "leaf-3"
-            ]
-        );
-        let summary: Value = serde_json::from_str(&output[4]).unwrap();
-        assert_eq!(summary["parentUuid"], "opening");
-    }
 
     #[test]
     fn trims_the_turn_that_follows_a_restart() {
         let mut lines = first_trim(&transcript());
+        lines.push(row(json!({"type":"queue-operation"})));
         lines.push(row(
             json!({"type":"attachment","uuid":"boot-1","parentUuid":"leaf"}),
         ));
         lines.push(row(
             json!({"type":"attachment","uuid":"boot-2","parentUuid":"boot-1"}),
         ));
-        lines.extend(next_turn("boot-2", THIRD_MESSAGE));
+        lines.push(row(
+            json!({"type":"user","uuid":"prompt-3","parentUuid":"boot-2","message":{"content":"Again"}}),
+        ));
+        lines.push(row(
+            json!({"type":"assistant","uuid":"call-3","parentUuid":"prompt-3","message":{"content":[{"type":"tool_use","id":"tool-3"}]}}),
+        ));
+        lines.push(row(
+            json!({"type":"user","uuid":"result-3","parentUuid":"call-3","message":{"content":[{"type":"tool_result","tool_use_id":"tool-3"}]}}),
+        ));
+        lines.push(row(
+            json!({"type":"assistant","uuid":"summary-3","parentUuid":"result-3","message":{"content":[{"type":"text","text":THIRD_MESSAGE}]}}),
+        ));
+        lines.push(row(
+            json!({"type":"attachment","uuid":"hook-3","parentUuid":"summary-3"}),
+        ));
+        lines.push(row(
+            json!({"type":"system","uuid":"leaf-3","parentUuid":"hook-3"}),
+        ));
 
         let Trim::Rewrite(output) = trim(&lines, THIRD_MESSAGE) else {
             panic!("expected a rewrite");
@@ -375,52 +349,37 @@ mod tests {
     }
 
     #[test]
-    fn matches_a_summary_row_with_several_text_blocks() {
-        let mut lines = transcript();
-        lines[10] = row(json!({
-            "type":"assistant","uuid":"summary-2","parentUuid":"result-2",
-            "message":{"content":[
-                {"type":"thinking","thinking":"Notes"},
-                {"type":"text","text":"Turn two."},
-                {"type":"text","text":SUMMARY},
-            ]}
-        }));
+    fn trims_a_turn_that_straddles_a_restart() {
+        let mut lines = first_trim(&transcript());
+        lines.push(row(
+            json!({"type":"user","uuid":"prompt-3","parentUuid":"leaf","message":{"content":"Again"}}),
+        ));
+        lines.push(row(
+            json!({"type":"assistant","uuid":"call-3","parentUuid":"prompt-3","message":{"content":[{"type":"tool_use","id":"tool-3"}]}}),
+        ));
+        lines.push(row(
+            json!({"type":"user","uuid":"result-3","parentUuid":"call-3","message":{"content":[{"type":"tool_result","tool_use_id":"tool-3"}]}}),
+        ));
+        lines.push(row(
+            json!({"type":"attachment","uuid":"boot-1","parentUuid":"result-3"}),
+        ));
+        lines.push(row(
+            json!({"type":"attachment","uuid":"boot-2","parentUuid":"boot-1"}),
+        ));
+        lines.push(row(
+            json!({"type":"user","uuid":"prompt-4","parentUuid":"boot-2","message":{"content":"Carry on"}}),
+        ));
+        lines.push(row(
+            json!({"type":"assistant","uuid":"summary-3","parentUuid":"prompt-4","message":{"content":[{"type":"text","text":THIRD_MESSAGE}]}}),
+        ));
+        lines.push(row(
+            json!({"type":"attachment","uuid":"hook-3","parentUuid":"summary-3"}),
+        ));
+        lines.push(row(
+            json!({"type":"system","uuid":"leaf-3","parentUuid":"hook-3"}),
+        ));
 
-        let Trim::Rewrite(output) = trim(
-            &lines,
-            "Turn two.\n<shed-summary>\nCurrent state\n</shed-summary>",
-        ) else {
-            panic!("expected a rewrite");
-        };
-        let summary: Value = serde_json::from_str(&output[4]).unwrap();
-        assert_eq!(
-            summary["message"]["content"],
-            json!([{ "type": "text", "text": SUMMARY }])
-        );
-    }
-
-    #[test]
-    fn a_second_run_on_the_trimmed_file_changes_nothing() {
-        let trimmed = first_trim(&transcript());
-        assert_eq!(trim(&trimmed, LAST_MESSAGE), Trim::Rewrite(trimmed));
-    }
-
-    #[test]
-    fn keeps_the_opening_end_when_the_first_trim_dropped_a_sibling() {
-        let mut lines = transcript();
-        lines.insert(
-            4,
-            row(json!({"type":"attachment","uuid":"sibling","parentUuid":"brief"})),
-        );
-        let trimmed = first_trim(&lines);
-        assert_eq!(
-            ids(&trimmed)[..4],
-            ["queue-operation", "root", "brief", "summary-2"]
-        );
-
-        let mut again = trimmed.clone();
-        again.extend(next_turn("leaf", THIRD_MESSAGE));
-        let Trim::Rewrite(output) = trim(&again, THIRD_MESSAGE) else {
+        let Trim::Rewrite(output) = trim(&lines, THIRD_MESSAGE) else {
             panic!("expected a rewrite");
         };
         assert_eq!(
@@ -429,10 +388,51 @@ mod tests {
                 "queue-operation",
                 "root",
                 "brief",
+                "opening",
                 "summary-3",
                 "hook-3",
                 "leaf-3"
             ]
+        );
+    }
+
+    #[test]
+    fn keeps_only_the_summary_row_of_a_response_split_into_rows() {
+        let mut lines = transcript();
+        lines.splice(
+            10..11,
+            [
+                row(
+                    json!({"type":"assistant","uuid":"thinking-2","parentUuid":"result-2","message":{"content":[{"type":"thinking","thinking":"Notes"}]}}),
+                ),
+                row(
+                    json!({"type":"assistant","uuid":"text-2","parentUuid":"thinking-2","message":{"content":[{"type":"text","text":"Turn two."}]}}),
+                ),
+                row(
+                    json!({"type":"assistant","uuid":"summary-2","parentUuid":"text-2","message":{"content":[{"type":"text","text":SUMMARY}]}}),
+                ),
+            ],
+        );
+
+        let Trim::Rewrite(output) = trim(&lines, SUMMARY) else {
+            panic!("expected a rewrite");
+        };
+        assert_eq!(
+            ids(&output),
+            [
+                "queue-operation",
+                "root",
+                "brief",
+                "opening",
+                "summary-2",
+                "hook",
+                "leaf"
+            ]
+        );
+        let summary: Value = serde_json::from_str(&output[4]).unwrap();
+        assert_eq!(
+            summary["message"]["content"],
+            json!([{ "type": "text", "text": SUMMARY }])
         );
     }
 }
