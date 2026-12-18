@@ -22,6 +22,10 @@ pub fn trim(lines: &[String], last_message: &str) -> Trim {
     else {
         return Trim::Skip;
     };
+    trim_chain(lines, &rows, summary)
+}
+
+fn trim_chain(lines: &[String], rows: &[Value], summary: &str) -> Trim {
     let mut by_uuid = HashMap::new();
     let mut only_child = HashMap::new();
     let mut leaf = None;
@@ -46,12 +50,12 @@ pub fn trim(lines: &[String], last_message: &str) -> Trim {
     else {
         return Trim::Pending;
     };
-    let Some(closing) = closing_rows(&rows, &by_uuid, leaf, summary_row) else {
+    let Some(closing) = closing_rows(rows, &by_uuid, leaf, summary_row) else {
         return Trim::Pending;
     };
     match rewrite(
         lines,
-        &rows,
+        rows,
         &by_uuid,
         &only_child,
         closing,
@@ -64,6 +68,10 @@ pub fn trim(lines: &[String], last_message: &str) -> Trim {
 }
 
 fn last_summary(row: &Value) -> Option<&str> {
+    if let Some(parts) = row["message"]["parts"].as_array() {
+        let part = parts.iter().rfind(|part| part["thought"] != true)?;
+        return summary_block(part["text"].as_str()?);
+    }
     let text = row["message"]["content"]
         .as_array()?
         .iter()
@@ -105,6 +113,7 @@ fn rewrite(
             && row["isMeta"] != true
             && row["isCompactSummary"] != true
             && row["isSidechain"] != true
+            && row["provenance"] != "system"
             && !has_tool_result(row)
     })?;
     let mut current = brief;
@@ -133,7 +142,11 @@ fn rewrite(
 
     let mut replacement = rows[summary_row].clone();
     replacement["parentUuid"] = rows[opening_end]["uuid"].clone();
-    replacement["message"]["content"] = json!([{ "type": "text", "text": summary }]);
+    if replacement["message"]["parts"].is_array() {
+        replacement["message"]["parts"] = json!([{ "text": summary }]);
+    } else {
+        replacement["message"]["content"] = json!([{ "type": "text", "text": summary }]);
+    }
     let mut replacement = replacement.to_string();
     replacement.push('\n');
 
@@ -172,9 +185,10 @@ fn summary_block(message: &str) -> Option<&str> {
 }
 
 fn has_tool_result(row: &Value) -> bool {
-    row["message"]["content"]
-        .as_array()
-        .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_result"))
+    row["type"] == "tool_result"
+        || row["message"]["content"]
+            .as_array()
+            .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_result"))
 }
 
 fn is_attachment_or_system(row: &Value) -> bool {
@@ -207,6 +221,28 @@ mod tests {
         ]
         .map(|line| format!("{line}\n"))
         .to_vec()
+    }
+
+    #[test]
+    fn reconnects_qwen_parts_without_retaining_thoughts() {
+        let lines = [
+            row(
+                json!({"type":"user","uuid":"u","parentUuid":null,"message":{"role":"user","parts":[{"text":"Brief"}]}}),
+            ),
+            row(json!({"type":"tool_result","uuid":"t","parentUuid":"u"})),
+            row(
+                json!({"type":"assistant","uuid":"a","parentUuid":"t","message":{"role":"model","parts":[{"thought":true,"text":"Notes"},{"text":LAST_MESSAGE}]}}),
+            ),
+            row(json!({"type":"system","uuid":"s","parentUuid":"a"})),
+        ];
+        let output = first_trim(&lines);
+        assert_eq!(ids(&output), ["u", "a", "s"]);
+        let final_row: Value = serde_json::from_str(&output[1]).unwrap();
+        assert_eq!(final_row["parentUuid"], "u");
+        assert_eq!(
+            final_row["message"],
+            json!({"role":"model","parts":[{"text":SUMMARY}]})
+        );
     }
 
     #[test]
