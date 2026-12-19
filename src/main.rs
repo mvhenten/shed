@@ -36,14 +36,15 @@ fn run() -> Result<(), Box<dyn Error>> {
             let lines: Vec<_> = input.split_inclusive('\n').map(str::to_owned).collect();
             match stop.trim(&lines) {
                 Trim::Skip => return Ok(()),
+                Trim::SkipCodexRollout => {
+                    eprintln!(
+                        "shed: skipping Codex rollout because resume uses a SQLite projection checkpointed by byte offset and record ordinal"
+                    );
+                    return Ok(());
+                }
                 Trim::Rewrite(output) if output == lines => return Ok(()),
                 Trim::Rewrite(output) => {
                     if replace(path, &output, input.len(), deadline)? {
-                        return Ok(());
-                    }
-                }
-                Trim::RewriteInPlace(output) => {
-                    if output == lines || update_in_place(path, &output, &input, deadline)? {
                         return Ok(());
                     }
                 }
@@ -62,45 +63,6 @@ fn run() -> Result<(), Box<dyn Error>> {
             return Ok(());
         }
     }
-}
-
-// Codex keeps its O_APPEND descriptor across turns. Renaming the rollout
-// would silently divert every later append to an unlinked file.
-fn update_in_place(
-    path: &str,
-    output: &[String],
-    input: &str,
-    deadline: Instant,
-) -> io::Result<bool> {
-    use std::os::unix::fs::{FileExt, MetadataExt};
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-        .open(path)?;
-    let output = output.concat();
-    let mut current = vec![0; input.len()];
-    if file.metadata()?.nlink() != 1 || output.len() > input.len() {
-        return Ok(true);
-    }
-    file.read_exact_at(&mut current, 0)?;
-    if current != input.as_bytes() || file.metadata()?.len() != input.len() as u64 {
-        return Ok(false);
-    }
-    if Instant::now() >= deadline {
-        return Ok(true);
-    }
-    let result = file.write_all_at(output.as_bytes(), 0).and_then(|_| {
-        if file.metadata()?.len() != input.len() as u64 {
-            return Ok(false);
-        }
-        file.set_len(output.len() as u64)?;
-        Ok(true)
-    });
-    if !matches!(result, Ok(true)) {
-        file.write_all_at(&current[..output.len()], 0)?;
-    }
-    result
 }
 
 fn complete_text(bytes: Vec<u8>) -> Result<Option<String>, FromUtf8Error> {

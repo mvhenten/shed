@@ -2,72 +2,46 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-mod codex;
-mod linear;
-
 #[derive(Debug, PartialEq)]
 pub enum Trim {
     Rewrite(Vec<String>),
-    RewriteInPlace(Vec<String>),
     Pending,
     Skip,
+    SkipCodexRollout,
 }
 
 pub struct Stop<'a> {
     pub path: String,
     summary: Option<&'a str>,
-    format: Option<linear::Format>,
 }
 
 impl<'a> Stop<'a> {
     pub fn parse(event: &'a Value) -> Result<Option<Self>, &'static str> {
-        let name = event["hook_event_name"]
-            .as_str()
-            .or(event["hookEventName"].as_str());
-        if !matches!(
-            name,
-            None | Some("Stop" | "post_agent" | "post_agent_turn" | "AfterAgent" | "agentStop")
-        ) {
+        let name = event["hook_event_name"].as_str();
+        if !matches!(name, None | Some("Stop")) {
             return Ok(None);
         }
-        let format = linear::Format::from_event(event);
-        let summary = match event
-            .get("last_assistant_message")
-            .or(event.get("response_text"))
-            .or(event.get("prompt_response"))
-        {
+        let summary = match event.get("last_assistant_message") {
             Some(message) => match message.as_str().and_then(summary_block) {
                 Some(summary) => Some(summary),
                 None => return Ok(None),
             },
-            None if format.is_some() || name == Some("Stop") => None,
+            None if name == Some("Stop") => None,
             None => return Ok(None),
         };
-        let Some(path) = event["transcript_path"]
-            .as_str()
-            .or(event["transcriptPath"].as_str())
-        else {
+        let Some(path) = event["transcript_path"].as_str() else {
             if event["last_assistant_message"].is_string() && event.get("transcript_path").is_none()
             {
                 return Err("missing or invalid transcript_path");
             }
             return Ok(None);
         };
-        if path.is_empty() {
+        if path.is_empty() || Path::new(path).is_dir() {
             return Ok(None);
         }
-        let mut path = path.to_owned();
-        if Path::new(&path).is_dir() {
-            let messages = Path::new(&path).join("messages.jsonl");
-            if !messages.is_file() {
-                return Ok(None);
-            }
-            path = messages.to_string_lossy().into_owned();
-        }
         Ok(Some(Self {
-            path,
+            path: path.to_owned(),
             summary,
-            format,
         }))
     }
 
@@ -88,20 +62,19 @@ impl<'a> Stop<'a> {
         if rows.iter().any(|row| !row.is_object()) {
             return Trim::Skip;
         }
-        if let Some(format) = self.format.or_else(|| linear::Format::detect(&rows)) {
-            return format.trim(lines, &rows, self.summary);
+        if rows.iter().any(|row| {
+            matches!(
+                row["type"].as_str(),
+                Some("session_meta" | "response_item" | "event_msg")
+            )
+        }) {
+            return Trim::SkipCodexRollout;
         }
-        let Some(summary) = self.summary else {
-            return Trim::Skip;
-        };
-        if codex::detect(&rows) {
-            return codex::trim(lines, &rows, summary);
-        }
-        trim_chain(lines, &rows, summary)
+        trim_chain(lines, &rows, self.summary)
     }
 }
 
-fn trim_chain(lines: &[String], rows: &[Value], summary: &str) -> Trim {
+fn trim_chain(lines: &[String], rows: &[Value], hook_summary: Option<&str>) -> Trim {
     let mut by_uuid = HashMap::new();
     let mut only_child = HashMap::new();
     let mut leaf = None;
@@ -119,10 +92,11 @@ fn trim_chain(lines: &[String], rows: &[Value], summary: &str) -> Trim {
             leaf = Some(index);
         }
     }
-    let Some(summary_row) = rows
+    let Some((summary_row, summary)) = rows
         .iter()
         .rposition(|row| row["type"] == "assistant")
-        .filter(|&index| last_summary(&rows[index]) == Some(summary))
+        .and_then(|index| last_summary(&rows[index]).map(|summary| (index, summary)))
+        .filter(|&(_, summary)| hook_summary.is_none_or(|expected| expected == summary))
     else {
         return Trim::Pending;
     };
@@ -144,10 +118,6 @@ fn trim_chain(lines: &[String], rows: &[Value], summary: &str) -> Trim {
 }
 
 fn last_summary(row: &Value) -> Option<&str> {
-    if let Some(parts) = row["message"]["parts"].as_array() {
-        let part = parts.iter().rfind(|part| part["thought"] != true)?;
-        return summary_block(part["text"].as_str()?);
-    }
     let text = row["message"]["content"]
         .as_array()?
         .iter()
@@ -189,7 +159,6 @@ fn rewrite(
             && row["isMeta"] != true
             && row["isCompactSummary"] != true
             && row["isSidechain"] != true
-            && row["provenance"] != "system"
             && !has_tool_result(row)
     })?;
     let mut current = brief;
@@ -218,11 +187,7 @@ fn rewrite(
 
     let mut replacement = rows[summary_row].clone();
     replacement["parentUuid"] = rows[opening_end]["uuid"].clone();
-    if replacement["message"]["parts"].is_array() {
-        replacement["message"]["parts"] = json!([{ "text": summary }]);
-    } else {
-        replacement["message"]["content"] = json!([{ "type": "text", "text": summary }]);
-    }
+    replacement["message"]["content"] = json!([{ "type": "text", "text": summary }]);
     let mut replacement = replacement.to_string();
     replacement.push('\n');
 
@@ -261,10 +226,9 @@ fn summary_block(message: &str) -> Option<&str> {
 }
 
 fn has_tool_result(row: &Value) -> bool {
-    row["type"] == "tool_result"
-        || row["message"]["content"]
-            .as_array()
-            .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_result"))
+    row["message"]["content"]
+        .as_array()
+        .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_result"))
 }
 
 fn is_attachment_or_system(row: &Value) -> bool {
@@ -278,29 +242,6 @@ mod tests {
     fn trim(lines: &[String], message: &str) -> Trim {
         let event = json!({"transcript_path":"session.jsonl","last_assistant_message":message});
         Stop::parse(&event).unwrap().unwrap().trim(lines)
-    }
-
-    #[test]
-    fn waits_for_the_current_summary_and_never_trims_past_new_work() {
-        let mut vibe = vec![
-            row(json!({"role":"user","content":"Brief"})),
-            row(json!({"role":"assistant","content":SUMMARY})),
-        ];
-        let mut codex = vec![
-            row(
-                json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Brief"}]}}),
-            ),
-            row(
-                json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":SUMMARY}]}}),
-            ),
-        ];
-        for lines in [&mut vibe, &mut codex] {
-            assert_eq!(trim(lines, THIRD_MESSAGE), Trim::Pending);
-            lines.push(lines[0].clone());
-            assert_eq!(trim(lines, SUMMARY), Trim::Pending);
-            lines.push("invalid\n".to_owned());
-            assert_eq!(trim(lines, SUMMARY), Trim::Skip);
-        }
     }
 
     const SUMMARY: &str = "<shed-summary>\nCurrent state\n</shed-summary>";
@@ -328,25 +269,21 @@ mod tests {
     }
 
     #[test]
-    fn reconnects_qwen_parts_without_retaining_thoughts() {
-        let lines = [
-            row(
-                json!({"type":"user","uuid":"u","parentUuid":null,"message":{"role":"user","parts":[{"text":"Brief"}]}}),
-            ),
-            row(json!({"type":"tool_result","uuid":"t","parentUuid":"u"})),
-            row(
-                json!({"type":"assistant","uuid":"a","parentUuid":"t","message":{"role":"model","parts":[{"thought":true,"text":"Notes"},{"text":LAST_MESSAGE}]}}),
-            ),
-            row(json!({"type":"system","uuid":"s","parentUuid":"a"})),
-        ];
-        let output = first_trim(&lines);
-        assert_eq!(ids(&output), ["u", "a", "s"]);
-        let final_row: Value = serde_json::from_str(&output[1]).unwrap();
-        assert_eq!(final_row["parentUuid"], "u");
-        assert_eq!(
-            final_row["message"],
-            json!({"role":"model","parts":[{"text":SUMMARY}]})
-        );
+    fn uses_the_final_summary_when_stop_omits_the_response() {
+        let event = json!({"hook_event_name":"Stop","transcript_path":"session.jsonl"});
+        let stop = Stop::parse(&event).unwrap().unwrap();
+        let mut lines = transcript();
+        assert_eq!(stop.trim(&lines), Trim::Rewrite(first_trim(&lines)));
+
+        lines.push(row(
+            json!({"type":"user","uuid":"prompt-3","parentUuid":"leaf","message":{"content":"Continue"}}),
+        ));
+        assert_eq!(stop.trim(&lines), Trim::Pending);
+
+        lines.push(row(
+            json!({"type":"assistant","uuid":"answer-3","parentUuid":"prompt-3","message":{"content":[{"type":"text","text":"Done without a summary."}]}}),
+        ));
+        assert_eq!(stop.trim(&lines), Trim::Pending);
     }
 
     #[test]
