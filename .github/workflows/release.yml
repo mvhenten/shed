@@ -3,14 +3,66 @@ name: Release
 on:
   pull_request:
   push:
-    tags:
-      - 'v*'
+    branches:
+      - main
+
+concurrency:
+  group: release-${{ github.event_name == 'push' && 'main' || github.run_id }}
+  queue: max
 
 permissions:
   contents: read
 
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      patch: ${{ steps.version.outputs.patch }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Prepare the patch version bump
+        id: version
+        shell: bash
+        run: |
+          tags=$(git tag --list --sort=-version:refname --format='%(refname:short) %(contents:subject)' 'v*')
+          tag=$(awk -v sha="$GITHUB_SHA" '$1 ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ && $0 == $1 " Release from " sha { print $1; exit }' <<< "$tags")
+          if [[ -z "$tag" ]]; then
+            latest=$(awk '$1 ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ { print $1; exit }' <<< "$tags")
+            [[ "$latest" =~ ^v([0-9]+\.[0-9]+)\.([0-9]+)$ ]]
+            tag="v${BASH_REMATCH[1]}.$((BASH_REMATCH[2] + 1))"
+          fi
+
+          export RELEASE_VERSION="${tag#v}"
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          for path in map(Path, ("Cargo.toml", "Cargo.lock")):
+              contents, count = re.subn(
+                  r'(?m)^name = "shed"\nversion = "[^"]+"$',
+                  f'name = "shed"\nversion = "{os.environ["RELEASE_VERSION"]}"',
+                  path.read_text(),
+              )
+              if count != 1:
+                  raise SystemExit(f"Expected one shed version in {path}")
+              path.write_text(contents)
+          PY
+
+          {
+            echo "tag=$tag"
+            echo 'patch<<PATCH'
+            git diff -- Cargo.toml Cargo.lock
+            echo PATCH
+          } >> "$GITHUB_OUTPUT"
+
   build:
+    needs: prepare
     strategy:
       matrix:
         include:
@@ -24,25 +76,35 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Apply the version bump
+        env:
+          RELEASE_PATCH: ${{ needs.prepare.outputs.patch }}
+        run: printf '%s\n' "$RELEASE_PATCH" | git apply --allow-empty
+
       - run: rustup target add ${{ matrix.target }}
       - run: cargo test --locked
       - run: cargo build --locked --release --target ${{ matrix.target }}
       - run: cp target/${{ matrix.target }}/release/shed shed-${{ matrix.target }}
 
       - uses: actions/upload-artifact@v7
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push'
         with:
           name: shed-${{ matrix.target }}
           path: shed-${{ matrix.target }}
           if-no-files-found: error
+          overwrite: true
 
   publish:
-    needs: build
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [prepare, build]
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
       - uses: actions/download-artifact@v8
         with:
           pattern: shed-*
@@ -51,6 +113,28 @@ jobs:
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_PATCH: ${{ needs.prepare.outputs.patch }}
+        shell: bash
         run: |
-          gh release create "$GITHUB_REF_NAME" shed-x86_64-unknown-linux-musl shed-aarch64-unknown-linux-musl --generate-notes
+          printf '%s\n' "$RELEASE_PATCH" | git apply --allow-empty
+          assets=(shed-x86_64-unknown-linux-musl shed-aarch64-unknown-linux-musl)
+          if git show-ref --verify --quiet "refs/tags/$RELEASE_TAG"; then
+            test "$(git tag --list --format='%(contents:subject)' "$RELEASE_TAG")" = "Release from $GITHUB_SHA"
+            git diff --exit-code "$RELEASE_TAG" --
+            if draft=$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft); then
+              if [[ "$draft" == true ]]; then
+                gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
+                gh release edit "$RELEASE_TAG" --draft=false
+              fi
+              exit 0
+            fi
+          else
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add Cargo.toml Cargo.lock
+            git commit --allow-empty -m "Bump version to ${RELEASE_TAG#v}"
+            git tag -a "$RELEASE_TAG" -m "Release from $GITHUB_SHA"
+            git push origin "refs/tags/$RELEASE_TAG"
+          fi
+          gh release create "$RELEASE_TAG" "${assets[@]}" --verify-tag --generate-notes
