@@ -1,27 +1,80 @@
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 #[derive(Debug, PartialEq)]
 pub enum Trim {
     Rewrite(Vec<String>),
     Pending,
     Skip,
+    SkipCodexRollout,
 }
 
-pub fn trim(lines: &[String], last_message: &str) -> Trim {
-    if lines.last().is_some_and(|line| !line.ends_with('\n')) {
-        return Trim::Pending;
+pub struct Stop<'a> {
+    pub path: String,
+    summary: Option<&'a str>,
+}
+
+impl<'a> Stop<'a> {
+    pub fn parse(event: &'a Value) -> Result<Option<Self>, &'static str> {
+        let name = event["hook_event_name"].as_str();
+        if !matches!(name, None | Some("Stop")) {
+            return Ok(None);
+        }
+        let summary = match event.get("last_assistant_message") {
+            Some(message) => match message.as_str().and_then(summary_block) {
+                Some(summary) => Some(summary),
+                None => return Ok(None),
+            },
+            None if name == Some("Stop") => None,
+            None => return Ok(None),
+        };
+        let Some(path) = event["transcript_path"].as_str() else {
+            if event["last_assistant_message"].is_string() && event.get("transcript_path").is_none()
+            {
+                return Err("missing or invalid transcript_path");
+            }
+            return Ok(None);
+        };
+        if path.is_empty() || Path::new(path).is_dir() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            path: path.to_owned(),
+            summary,
+        }))
     }
-    let Some(summary) = summary_block(last_message) else {
-        return Trim::Skip;
-    };
-    let Some(rows) = lines
-        .iter()
-        .map(|line| serde_json::from_str(line).ok())
-        .collect::<Option<Vec<Value>>>()
-    else {
-        return Trim::Skip;
-    };
+
+    pub fn trim(&self, lines: &[String]) -> Trim {
+        if lines.last().is_some_and(|line| !line.ends_with('\n')) {
+            return Trim::Pending;
+        }
+        let Some(rows) = lines
+            .iter()
+            .map(|line| serde_json::from_str(line).ok())
+            .collect::<Option<Vec<Value>>>()
+        else {
+            return Trim::Skip;
+        };
+        if rows.is_empty() {
+            return Trim::Pending;
+        }
+        if rows.iter().any(|row| !row.is_object()) {
+            return Trim::Skip;
+        }
+        if rows.iter().any(|row| {
+            matches!(
+                row["type"].as_str(),
+                Some("session_meta" | "response_item" | "event_msg")
+            )
+        }) {
+            return Trim::SkipCodexRollout;
+        }
+        trim_chain(lines, &rows, self.summary)
+    }
+}
+
+fn trim_chain(lines: &[String], rows: &[Value], hook_summary: Option<&str>) -> Trim {
     let mut by_uuid = HashMap::new();
     let mut only_child = HashMap::new();
     let mut leaf = None;
@@ -39,19 +92,20 @@ pub fn trim(lines: &[String], last_message: &str) -> Trim {
             leaf = Some(index);
         }
     }
-    let Some(summary_row) = rows
+    let Some((summary_row, summary)) = rows
         .iter()
         .rposition(|row| row["type"] == "assistant")
-        .filter(|&index| last_summary(&rows[index]) == Some(summary))
+        .and_then(|index| last_summary(&rows[index]).map(|summary| (index, summary)))
+        .filter(|&(_, summary)| hook_summary.is_none_or(|expected| expected == summary))
     else {
         return Trim::Pending;
     };
-    let Some(closing) = closing_rows(&rows, &by_uuid, leaf, summary_row) else {
+    let Some(closing) = closing_rows(rows, &by_uuid, leaf, summary_row) else {
         return Trim::Pending;
     };
     match rewrite(
         lines,
-        &rows,
+        rows,
         &by_uuid,
         &only_child,
         closing,
@@ -185,6 +239,11 @@ fn is_attachment_or_system(row: &Value) -> bool {
 mod tests {
     use super::*;
 
+    fn trim(lines: &[String], message: &str) -> Trim {
+        let event = json!({"transcript_path":"session.jsonl","last_assistant_message":message});
+        Stop::parse(&event).unwrap().unwrap().trim(lines)
+    }
+
     const SUMMARY: &str = "<shed-summary>\nCurrent state\n</shed-summary>";
     const LAST_MESSAGE: &str = "Turn two.\n\n<shed-summary>\nCurrent state\n</shed-summary>";
 
@@ -207,6 +266,24 @@ mod tests {
         ]
         .map(|line| format!("{line}\n"))
         .to_vec()
+    }
+
+    #[test]
+    fn uses_the_final_summary_when_stop_omits_the_response() {
+        let event = json!({"hook_event_name":"Stop","transcript_path":"session.jsonl"});
+        let stop = Stop::parse(&event).unwrap().unwrap();
+        let mut lines = transcript();
+        assert_eq!(stop.trim(&lines), Trim::Rewrite(first_trim(&lines)));
+
+        lines.push(row(
+            json!({"type":"user","uuid":"prompt-3","parentUuid":"leaf","message":{"content":"Continue"}}),
+        ));
+        assert_eq!(stop.trim(&lines), Trim::Pending);
+
+        lines.push(row(
+            json!({"type":"assistant","uuid":"answer-3","parentUuid":"prompt-3","message":{"content":[{"type":"text","text":"Done without a summary."}]}}),
+        ));
+        assert_eq!(stop.trim(&lines), Trim::Pending);
     }
 
     #[test]

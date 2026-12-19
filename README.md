@@ -1,8 +1,10 @@
 Shed. Shedding dead weight from your context.
 
-Shed is a Claude Code Stop hook for long-lived sessions. At the end of a turn, it checks that the rolling summary in the Stop event matches the final assistant message saved in the transcript. It keeps the opening brief and its startup context, the marked summary, and any closing hook records on the active conversation chain. It drops the intervening turns, including earlier summaries, tool calls, and tool results.
+Shed is a Claude Code Stop hook for long-lived sessions. It keeps the opening brief and its startup context, the latest marked summary, and closing hook records. It drops the intervening turns, including earlier summaries, tool calls, and tool results.
 
-Shed waits up to 1 second for Claude Code to write the final assistant row. Shed leaves the transcript untouched if the current summary cannot be verified or the retained conversation chain cannot be reconstructed. A transcript append that overlaps the final file replacement can still be lost.
+Shed waits up to one second for the final assistant row. When the hook supplies a response, its summary must match the one saved in the transcript. When a Stop event omits the response, Shed checks only the final assistant row for a summary. It skips incomplete or unrecognized sessions.
+
+**This permanently shortens the JSONL file.** Back up important sessions. An append overlapping the final write can still be lost.
 
 ## Install
 
@@ -18,7 +20,9 @@ These commands use `$HOME/.local/bin`. Add it to your `PATH` if needed.
 
 ## Configure the Stop hook
 
-Add this hook to `~/.claude/settings.json` or to `.claude/settings.json` in your project. If you already have Stop hooks, append the new entry to the existing `Stop` array.
+Run `shed` as a command hook with the harness's JSON event on stdin. No harness flag is needed.
+
+For Claude Code, add this hook to `~/.claude/settings.json` or `.claude/settings.json` in your project. If you already have Stop hooks, append the new entry to the existing `Stop` array.
 
 ```json
 {
@@ -34,7 +38,14 @@ Add this hook to `~/.claude/settings.json` or to `.claude/settings.json` in your
 }
 ```
 
-## Add to CLAUDE.md
+### Transcript support
+
+Shed trims Claude Code's UUID-linked JSONL transcripts.
+
+- Shed skips Codex rollouts because resume uses a SQLite projection checkpointed by byte offset and record ordinal. Shrinking a rollout would break resume.
+- Shed skips Mistral Vibe. The `post_agent` hook receives the unified session directory before Vibe commits the final response. Trimming requires a hook inside Vibe that can update its live runtime and persisted session together.
+
+## Add to your agent instructions (e.g. CLAUDE.md)
 
 ```text
 End every turn's final message with a short rolling summary. Carry forward

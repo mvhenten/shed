@@ -23,12 +23,10 @@ fn main() {
 
 fn run() -> Result<(), Box<dyn Error>> {
     let hook: Value = serde_json::from_reader(io::stdin().lock())?;
-    let Some(last_message) = hook["last_assistant_message"].as_str() else {
+    let Some(stop) = trim::Stop::parse(&hook)? else {
         return Ok(());
     };
-    let path = hook["transcript_path"]
-        .as_str()
-        .ok_or("missing or invalid transcript_path")?;
+    let path = stop.path.as_str();
     let watch = inotify::init(inotify::CreateFlags::CLOEXEC)?;
     inotify::add_watch(&watch, path, inotify::WatchFlags::MODIFY)?;
     let deadline = Instant::now() + WAIT_BUDGET;
@@ -36,8 +34,14 @@ fn run() -> Result<(), Box<dyn Error>> {
     loop {
         if let Some(input) = complete_text(fs::read(path)?)? {
             let lines: Vec<_> = input.split_inclusive('\n').map(str::to_owned).collect();
-            match trim::trim(&lines, last_message) {
+            match stop.trim(&lines) {
                 Trim::Skip => return Ok(()),
+                Trim::SkipCodexRollout => {
+                    eprintln!(
+                        "shed: skipping Codex rollout because resume uses a SQLite projection checkpointed by byte offset and record ordinal"
+                    );
+                    return Ok(());
+                }
                 Trim::Rewrite(output) if output == lines => return Ok(()),
                 Trim::Rewrite(output) => {
                     if replace(path, &output, input.len(), deadline)? {
